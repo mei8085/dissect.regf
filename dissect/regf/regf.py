@@ -3,6 +3,8 @@ from __future__ import annotations
 import logging
 import os
 import struct
+from dataclasses import dataclass
+from enum import Enum
 from functools import cached_property, lru_cache
 from io import BytesIO
 from typing import TYPE_CHECKING, BinaryIO, TypeAlias
@@ -44,6 +46,43 @@ STABLE = 0
 VOLATILE = 1
 
 
+class ClassNameSource(Enum):
+    """Provenance of a key's class name in exported evidence."""
+
+    #: The key has no class name (no class name cell, or a zero length one).
+    EMPTY = "empty"
+    #: The key's own (display) name, only ever used as an explicitly
+    #: requested fallback, never as a silent substitute for the class name.
+    KEY_NAME = "key_name"
+    #: Read from the key's dedicated class name cell.
+    CLASS_CELL = "class_cell"
+
+
+@dataclass(frozen=True)
+class ClassNameEvidence:
+    """Standalone evidence record for a key's class name.
+
+    The record is attributed to the key node's own cell offset
+    (``key_offset``), which is stable even when a parent key is renamed,
+    unlike the (display) path which is derived from parent key names.
+    The raw class name cell offset and length are preserved exactly as
+    stored in the key node.
+    """
+
+    #: Cell offset of the key node this evidence belongs to.
+    key_offset: int | None
+    #: Display name of the key itself (sourced from the key node name field).
+    key_name: str
+    #: The class name, or ``None`` when the key has none.
+    class_name: str | None
+    #: Where ``class_name`` came from.
+    source: ClassNameSource
+    #: Raw cell index of the class name cell, ``None`` when absent.
+    class_offset: int | None
+    #: Raw class name length as stored in the key node.
+    class_length: int
+
+
 class RegistryHive:
     def __init__(self, fh: BinaryIO):
         self.fh = fh
@@ -82,7 +121,7 @@ class RegistryHive:
         return self._root
 
     def cell(self, offset: int) -> CellType:
-        return self.parse_cell_data(self.cell_data(offset))
+        return self.parse_cell_data(self.cell_data(offset), offset)
 
     def _cell_data(self, offset: int) -> tuple[bool, bytes]:
         self.fh.seek(self._hbin_offset + offset)
@@ -98,11 +137,11 @@ class RegistryHive:
         _, data = self._cell_data(offset)
         return data
 
-    def parse_cell_data(self, data: bytes) -> CellType:
+    def parse_cell_data(self, data: bytes, offset: int | None = None) -> CellType:
         sig = data[:2]
 
         if cls := _CELL_CLASSES.get(sig):
-            return cls(self, data)
+            return cls(self, data, offset=offset)
 
         raise NotImplementedError(repr(sig))
 
@@ -134,8 +173,9 @@ class RegistryHive:
 
             offset = self.fh.tell()
             while offset < next_hbin:
-                allocated, data = self._cell_data(offset - self._hbin_offset)
-                cell = _CELL_CLASSES.get(data[:2], lambda hive, buf: buf)(self, data)
+                cell_offset = offset - self._hbin_offset
+                allocated, data = self._cell_data(cell_offset)
+                cell = cls(self, data, offset=cell_offset) if (cls := _CELL_CLASSES.get(data[:2])) else data
 
                 yield offset, allocated, cell
                 offset += 4 + len(data)
@@ -145,8 +185,9 @@ class Cell:
     __signature__ = b""
     __struct__ = None
 
-    def __init__(self, hive: RegistryHive, data: bytes, strict: bool = True):
+    def __init__(self, hive: RegistryHive, data: bytes, strict: bool = True, offset: int | None = None):
         self.hive = hive
+        self.offset = offset
 
         if data[:2] != self.__signature__:
             raise Error(f"Invalid {self.__class__.__name__} signature {data[:2]!r}, expected {self.__signature__!r}")
@@ -158,12 +199,15 @@ class KeyNode(Cell):
     __signature__ = b"nk"
     __struct__ = c_regf._CM_KEY_NODE
 
-    def __init__(self, hive: RegistryHive, data: bytes):
-        super().__init__(hive, data)
+    def __init__(self, hive: RegistryHive, data: bytes, offset: int | None = None):
+        super().__init__(hive, data, offset=offset)
         self._cache = {}
 
         self.class_name = None
+        self.class_name_offset = None
+        self.class_name_length = self.cell.ClassLength
         if (class_idx := self.cell.Class) != 0xFFFFFFFF:
+            self.class_name_offset = class_idx
             self.class_name = self.hive.cell_data(class_idx)[: self.cell.ClassLength].decode("utf-16-le")
 
         name_length = self.cell.NameLength
@@ -172,6 +216,37 @@ class KeyNode(Cell):
 
     def __repr__(self) -> str:
         return f"<KeyNode {self.name}>"
+
+    def class_name_evidence(self, fallback_to_name: bool = False) -> ClassNameEvidence:
+        """Export this key's class name as standalone evidence.
+
+        The class name is its own artefact: it is never silently replaced by
+        the key's display name. When the key has no class name, ``class_name``
+        is ``None`` and the source is :attr:`ClassNameSource.EMPTY`. Only when
+        ``fallback_to_name`` is explicitly requested is the key name reported
+        in place of the class name, clearly labelled
+        :attr:`ClassNameSource.KEY_NAME`.
+
+        The evidence is attributed to this key's own cell offset, so renaming
+        a parent key (which changes :attr:`path`) does not change which key
+        the record belongs to.
+        """
+        class_name = self.class_name or None
+        source = ClassNameSource.EMPTY
+        if class_name is not None:
+            source = ClassNameSource.CLASS_CELL
+        elif fallback_to_name:
+            class_name = self.name
+            source = ClassNameSource.KEY_NAME
+
+        return ClassNameEvidence(
+            key_offset=self.offset,
+            key_name=self.name,
+            class_name=class_name,
+            source=source,
+            class_offset=self.class_name_offset,
+            class_length=self.class_name_length,
+        )
 
     @cached_property
     def timestamp(self) -> datetime:
@@ -279,15 +354,15 @@ class ValueList:
                 log.warning("Invalid cell signature %r at offset 0x%x", data[:2], entry)
                 continue
 
-            yield KeyValue(self.hive, data)
+            yield KeyValue(self.hive, data, offset=entry)
 
 
 class KeyValue(Cell):
     __signature__ = b"vk"
     __struct__ = c_regf._CM_KEY_VALUE
 
-    def __init__(self, hive: RegistryHive, data: bytes):
-        super().__init__(hive, data)
+    def __init__(self, hive: RegistryHive, data: bytes, offset: int | None = None):
+        super().__init__(hive, data, offset=offset)
 
         if (name_length := self.cell.NameLength) == 0:
             self.name = "(Default)"

@@ -125,3 +125,63 @@ def test_fastleaf_non_ascii_subkey(fastleaf_hive: BinaryIO) -> None:
 
     with pytest.raises(RegistryKeyNotFoundError):
         root.subkey("Missing")
+
+
+def test_class_name_evidence_from_class_cell(system_hive: BinaryIO) -> None:
+    hive = regf.RegistryHive(system_hive)
+    jd = hive.open("ControlSet001\\Control\\Lsa\\JD")
+
+    evidence = jd.class_name_evidence()
+
+    assert evidence.class_name == "cdebfed5"
+    assert evidence.source is regf.ClassNameSource.CLASS_CELL
+    # Raw length and offset are preserved as stored in the key node
+    assert evidence.class_offset == jd.cell.Class == 0xD1688
+    assert evidence.class_length == jd.cell.ClassLength == 16
+    assert evidence.key_offset == jd.offset
+    assert evidence.key_name == "JD"
+
+
+def test_class_name_evidence_empty(system_hive: BinaryIO) -> None:
+    hive = regf.RegistryHive(system_hive)
+    lsa = hive.open("ControlSet001\\Control\\Lsa")
+
+    evidence = lsa.class_name_evidence()
+
+    # An absent class name is its own source, not a substitute
+    assert evidence.class_name is None
+    assert evidence.source is regf.ClassNameSource.EMPTY
+    assert evidence.class_offset is None
+    assert evidence.class_length == 0
+    assert evidence.key_offset == lsa.offset
+    assert evidence.key_name == "Lsa"
+
+
+def test_class_name_evidence_key_name_fallback(system_hive: BinaryIO) -> None:
+    hive = regf.RegistryHive(system_hive)
+    lsa = hive.open("ControlSet001\\Control\\Lsa")
+
+    evidence = lsa.class_name_evidence(fallback_to_name=True)
+
+    # The display name is only used when explicitly requested, and is
+    # clearly labelled as such instead of masquerading as a class name
+    assert evidence.class_name == "Lsa"
+    assert evidence.source is regf.ClassNameSource.KEY_NAME
+    assert evidence.class_offset is None
+    assert evidence.class_length == 0
+
+
+def test_class_name_evidence_parent_rename(system_hive: BinaryIO) -> None:
+    hive = regf.RegistryHive(system_hive)
+    jd = hive.open("ControlSet001\\Control\\Lsa\\JD")
+
+    before = jd.class_name_evidence()
+    path_before = jd.path
+
+    # Renaming a parent key changes the (display) path of the key...
+    parent = hive.open("ControlSet001\\Control\\Lsa")
+    parent.name = "Renamed"
+    assert jd.path != path_before
+
+    # ...but not the attribution of the class name evidence
+    assert jd.class_name_evidence() == before
