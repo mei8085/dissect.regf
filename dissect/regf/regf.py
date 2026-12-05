@@ -1,11 +1,12 @@
 from __future__ import annotations
 
+import enum
 import logging
 import os
 import struct
 from functools import cached_property, lru_cache
 from io import BytesIO
-from typing import TYPE_CHECKING, BinaryIO, TypeAlias
+from typing import TYPE_CHECKING, BinaryIO, NamedTuple, TypeAlias
 
 from dissect.util.ts import wintimestamp
 
@@ -31,7 +32,7 @@ from dissect.regf.exceptions import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Iterator, Sequence
     from datetime import datetime
 
 log = logging.getLogger(__name__)
@@ -42,6 +43,239 @@ CellType: TypeAlias = "IndexLeaf | FastLeaf | HashLeaf | IndexRoot | KeyNode | K
 
 STABLE = 0
 VOLATILE = 1
+
+#: Magic signature of a registry hive base block, stored as the ASCII ``regf``
+#: (little-endian ``ULONG`` ``0x66676572``).
+HBASE_MAGIC = b"regf"
+HBASE_SIGNATURE = 0x66676572
+
+#: Number of leading base-block bytes covered by the header XOR checksum.
+#: The ``CheckSum`` field itself starts at offset 0x1FC (508).
+HBASE_CHECKSUM_BYTES = 508
+
+
+class HeaderTrustStatus(enum.Enum):
+    """Trust verdict for a registry hive base block header.
+
+    The verdict only describes whether the header's integrity information
+    verifies. It is deliberately kept separate from readability: a header
+    that fails validation can still describe a hive whose keys a reviewer
+    needs to inspect, but those contents must not be treated as trusted.
+    """
+
+    TRUSTED = "trusted"
+    """The magic signature, checksum and sequence numbers all verify."""
+
+    DIRTY = "dirty"
+    """The header checksum does not match; the hive is dirty and needs recovery."""
+
+    TRANSACTION = "transaction"
+    """Sequence1 and Sequence2 differ; the hive may be undergoing a transaction."""
+
+    INVALID = "invalid"
+    """The header magic signature is wrong or the base block cannot be validated."""
+
+
+#: Alternative names for :class:`HeaderTrustStatus`.
+HeaderTrust = HeaderTrustStatus
+HeaderTrustState = HeaderTrustStatus
+
+
+class HeaderReadability(enum.Enum):
+    """Whether a hive image can still be parsed and inspected."""
+
+    READABLE = "readable"
+    """The header parsed and key/value traversal can be attempted."""
+
+    UNREADABLE = "unreadable"
+    """The header could not be parsed; reliable traversal is not possible."""
+
+
+class HeaderIssue(NamedTuple):
+    """A single header validation finding."""
+
+    code: str
+    """Machine-readable issue code, e.g. ``checksum_mismatch``."""
+
+    message: str
+    """Human-readable, log-ready description of the finding."""
+
+    level: int = logging.WARNING
+    """Log level associated with the finding."""
+
+
+class HeaderStatus:
+    """Detailed result of validating a registry hive base block header.
+
+    Combines the structural signature check, the XOR checksum (the source of
+    the legacy ``dirty`` attribute), the sequence/transaction state and the
+    validation findings that were emitted to the logger.
+
+    ``trusted`` and ``readable`` answer different questions and are never
+    derived from each other: *trusted* means the header integrity checks pass,
+    while *readable* means the parser can still walk the hive. A reviewer may
+    read every key of an untrusted hive, but must not write that readability
+    off as trustworthiness.
+    """
+
+    def __init__(
+        self,
+        *,
+        filename: str,
+        signature_valid: bool,
+        checksum_valid: bool,
+        sequence_valid: bool,
+        readable: bool = True,
+        issues: Sequence[HeaderIssue] = (),
+    ) -> None:
+        self.filename = filename
+        self.signature_valid = signature_valid
+        self.checksum_valid = checksum_valid
+        self.sequence_valid = sequence_valid
+        self._readable = readable
+        self.issues: tuple[HeaderIssue, ...] = tuple(issues)
+
+    @property
+    def dirty(self) -> bool:
+        """Whether the header checksum verification failed (the hive is dirty)."""
+        return not self.checksum_valid
+
+    @property
+    def in_transaction(self) -> bool:
+        """Whether the sequence numbers differ (a transaction may be open)."""
+        return not self.sequence_valid
+
+    @property
+    def trusted(self) -> bool:
+        """Whether every header integrity check passed.
+
+        This is intentionally independent of :attr:`readable`.
+        """
+        return self.signature_valid and self.checksum_valid and self.sequence_valid
+
+    @property
+    def is_trusted(self) -> bool:
+        """Alias for :attr:`trusted`."""
+        return self.trusted
+
+    @property
+    def trustworthy(self) -> bool:
+        """Alias for :attr:`trusted`."""
+        return self.trusted
+
+    @property
+    def trust_status(self) -> HeaderTrustStatus:
+        """Coarse trust state; the most severe failed check takes priority."""
+        if not self.signature_valid:
+            return HeaderTrustStatus.INVALID
+        if not self.checksum_valid:
+            return HeaderTrustStatus.DIRTY
+        if not self.sequence_valid:
+            return HeaderTrustStatus.TRANSACTION
+        return HeaderTrustStatus.TRUSTED
+
+    @property
+    def trust(self) -> HeaderTrustStatus:
+        """Alias for :attr:`trust_status`."""
+        return self.trust_status
+
+    @property
+    def readable(self) -> bool:
+        """Whether the hive remains readable despite any header problems."""
+        return self._readable
+
+    @property
+    def readability(self) -> HeaderReadability:
+        """Readability state derived from :attr:`readable`."""
+        return HeaderReadability.READABLE if self._readable else HeaderReadability.UNREADABLE
+
+    @property
+    def messages(self) -> tuple[str, ...]:
+        """Rendered validation messages in check order."""
+        return tuple(issue.message for issue in self.issues)
+
+    @property
+    def warnings(self) -> tuple[str, ...]:
+        """Rendered messages logged at ``WARNING`` level or above."""
+        return tuple(issue.message for issue in self.issues if issue.level >= logging.WARNING)
+
+    def __repr__(self) -> str:
+        return (
+            f"<HeaderStatus filename={self.filename!r} trust={self.trust_status.value} "
+            f"readable={self.readable} issues={len(self.issues)}>"
+        )
+
+
+def validate_hbase_header(
+    data: bytes,
+    header: c_regf._HBASE_BLOCK,
+    filename: str,
+) -> HeaderStatus:
+    """Validate a hive base block header and log any findings.
+
+    The checksum is the XOR of the 32-bit words in the first
+    :data:`HBASE_CHECKSUM_BYTES` bytes of the base block, compared against the
+    ``CheckSum`` field at offset 0x1FC. The magic signature and the sequence
+    numbers are checked as well.
+
+    Validation failures are logged but do not raise: the resulting
+    :class:`HeaderStatus` keeps the hive readable so a reviewer can still
+    inspect its keys and values.
+    """
+    signature = data[:4]
+    signature_valid = signature == HBASE_MAGIC
+
+    checksum = xor32_crc(data[:HBASE_CHECKSUM_BYTES])
+    checksum_valid = checksum == header.CheckSum
+
+    sequence_valid = header.Sequence1 == header.Sequence2
+
+    issues: list[HeaderIssue] = []
+
+    if not signature_valid:
+        message = (
+            f"Invalid registry hive signature {signature!r} for hive {filename!r}, "
+            f"expected {HBASE_MAGIC!r} (0x{HBASE_SIGNATURE:08x})"
+        )
+        issues.append(HeaderIssue("invalid_signature", message, logging.WARNING))
+        log.warning(
+            "Invalid registry hive signature %r for hive %r, expected %r",
+            signature,
+            filename,
+            HBASE_MAGIC,
+        )
+
+    if checksum_valid:
+        log.debug("Hive %r checksum OK", filename)
+    else:
+        message = (
+            f"Checksum failed, the {filename!r} hive is dirty, recovery needed, "
+            "may not be able to read keys and values properly"
+        )
+        issues.append(HeaderIssue("checksum_mismatch", message, logging.WARNING))
+        log.warning(
+            "Checksum failed, the %r hive is dirty, recovery needed, may not be able to read keys and values properly",
+            filename,
+        )
+
+    if sequence_valid:
+        log.debug("Hive %r is not undergoing any transactions", filename)
+    else:
+        message = f"The hive {filename!r} is undergoing a transaction, may not be able to read keys and values properly"
+        issues.append(HeaderIssue("transaction_in_progress", message, logging.WARNING))
+        log.warning(
+            "The hive %r is undergoing a transaction, may not be able to read keys and values properly",
+            filename,
+        )
+
+    return HeaderStatus(
+        filename=filename,
+        signature_valid=signature_valid,
+        checksum_valid=checksum_valid,
+        sequence_valid=sequence_valid,
+        readable=True,
+        issues=issues,
+    )
 
 
 class RegistryHive:
@@ -54,24 +288,16 @@ class RegistryHive:
         self.version = self.header.Minor
         self.filename = self.header.FileName.rstrip("\x00")
 
-        self.dirty = xor32_crc(data[:508]) == self.header.CheckSum
-        if self.dirty:
-            log.warning(
-                "Checksum failed, the %r hive is dirty, recovery needed, "
-                "may not be able to read keys and values properly",
-                self.filename,
-            )
-        else:
-            log.debug("Hive %r checksum OK", self.filename)
+        # The header trust status combines validation, logging and the dirty
+        # state. It does not gate parsing: an untrusted header still leaves the
+        # hive readable for a reviewer.
+        self.header_status = validate_hbase_header(data, self.header, self.filename)
 
-        self.in_transaction = self.header.Sequence1 != self.header.Sequence2
-        if self.in_transaction:
-            log.warning(
-                "The hive %r is undergoing a transaction, may not be able to read keys and values properly",
-                self.filename,
-            )
-        else:
-            log.debug("Hive %r is not undergoing any transactions", self.filename)
+        # Legacy attributes retained for backwards compatibility. ``dirty`` is
+        # True when the header checksum verification failed, i.e. the hive is
+        # dirty and may require recovery.
+        self.dirty = self.header_status.dirty
+        self.in_transaction = self.header_status.in_transaction
 
         self._hbin_offset = len(c_regf._HBASE_BLOCK)
         self._root = self.cell(self.header.RootCell)
@@ -80,6 +306,75 @@ class RegistryHive:
 
     def root(self) -> KeyNode:
         return self._root
+
+    @property
+    def header_trust_status(self) -> HeaderTrustStatus:
+        """The validated header trust state."""
+        return self.header_status.trust_status
+
+    @property
+    def header_trust(self) -> HeaderTrustStatus:
+        """Alias for :attr:`header_trust_status`."""
+        return self.header_status.trust_status
+
+    @property
+    def header_state(self) -> HeaderTrustStatus:
+        """Alias for :attr:`header_trust_status`."""
+        return self.header_status.trust_status
+
+    @property
+    def trust(self) -> HeaderTrustStatus:
+        """Alias for :attr:`header_trust_status`."""
+        return self.header_status.trust_status
+
+    @property
+    def trust_status(self) -> HeaderStatus:
+        """Detailed header validation and trust status."""
+        return self.header_status
+
+    @property
+    def header_validation(self) -> HeaderStatus:
+        """Alias for :attr:`trust_status`."""
+        return self.header_status
+
+    @property
+    def trusted(self) -> bool:
+        """Whether the header passed all integrity checks.
+
+        Readability (:attr:`readable`) is a separate property; a hive can be
+        readable without being trusted.
+        """
+        return self.header_status.trusted
+
+    @property
+    def is_trusted(self) -> bool:
+        """Alias for :attr:`trusted`."""
+        return self.trusted
+
+    @property
+    def trustworthy(self) -> bool:
+        """Alias for :attr:`trusted`."""
+        return self.trusted
+
+    @property
+    def is_trustworthy(self) -> bool:
+        """Alias for :attr:`trusted`."""
+        return self.trusted
+
+    @property
+    def readable(self) -> bool:
+        """Whether keys and values can still be read from this hive."""
+        return self.header_status.readable
+
+    @property
+    def is_readable(self) -> bool:
+        """Alias for :attr:`readable`."""
+        return self.readable
+
+    @property
+    def readability(self) -> HeaderReadability:
+        """Readability state of the hive image, independent of trust."""
+        return self.header_status.readability
 
     def cell(self, offset: int) -> CellType:
         return self.parse_cell_data(self.cell_data(offset))

@@ -5,11 +5,27 @@ from dissect.regf.exceptions import (
     RegistryKeyNotFoundError,
     RegistryValueNotFoundError,
 )
-from dissect.regf.regf import RegistryHive
+from dissect.regf.regf import (
+    HeaderIssue,
+    HeaderReadability,
+    HeaderStatus,
+    HeaderTrust,
+    HeaderTrustState,
+    HeaderTrustStatus,
+    RegistryHive,
+    validate_hbase_header,
+)
 
 __all__ = [
     "Error",
+    "HeaderIssue",
+    "HeaderReadability",
+    "HeaderStatus",
+    "HeaderTrust",
+    "HeaderTrustState",
+    "HeaderTrustStatus",
     "RegistryHive",
     "RegistryKeyNotFoundError",
     "RegistryValueNotFoundError",
+    "validate_hbase_header",
 ]
