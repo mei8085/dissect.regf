@@ -5,9 +5,17 @@ from dissect.regf.exceptions import (
     RegistryKeyNotFoundError,
     RegistryValueNotFoundError,
 )
-from dissect.regf.regf import RegistryHive
+from dissect.regf.regf import (
+    CellClassification,
+    CellEvidence,
+    CellEvidenceClass,
+    RegistryHive,
+)
 
 __all__ = [
+    "CellClassification",
+    "CellEvidence",
+    "CellEvidenceClass",
     "Error",
     "RegistryHive",
     "RegistryKeyNotFoundError",

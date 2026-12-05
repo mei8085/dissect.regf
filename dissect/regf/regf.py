@@ -3,6 +3,8 @@ from __future__ import annotations
 import logging
 import os
 import struct
+from dataclasses import dataclass
+from enum import Enum
 from functools import cached_property, lru_cache
 from io import BytesIO
 from typing import TYPE_CHECKING, BinaryIO, TypeAlias
@@ -42,6 +44,118 @@ CellType: TypeAlias = "IndexLeaf | FastLeaf | HashLeaf | IndexRoot | KeyNode | K
 
 STABLE = 0
 VOLATILE = 1
+
+#: Sentinel cell index used throughout the registry format to mean "no cell".
+HIVE_END = 0xFFFFFFFF
+
+#: High bit that marks a cell index as pointing into the volatile store instead
+#: of the stable (on-disk) cell store.
+VOLATILE_CELL = 0x80000000
+
+#: Maximum size of a value stored directly in a ``vk`` data cell before it is
+#: split into big data segments (``CM_KEY_VALUE_BIG``).
+CM_KEY_VALUE_BIG = 0x3FD8
+
+
+class CellEvidenceClass(Enum):
+    """Forensic classification of a single physical hive cell.
+
+    The classification combines two independent observations:
+
+    * whether the cell is marked allocated in its own size header, and
+    * whether the cell is reachable from the hive root key through the
+      subkey, value and data references the format defines.
+
+    A cell that a reachable cell references but is marked free stays
+    :attr:`FREE` (its contents are not trusted enough to traverse through),
+    but the conflict is kept on the evidence record through
+    :attr:`CellEvidence.allocation_conflict`.
+    """
+
+    #: Allocated and reachable from the root key.
+    REACHABLE = "reachable"
+    #: Allocated but not reachable from any root key reference (orphaned data
+    #: that an examiner may still be able to recover).
+    LOST = "lost"
+    #: Marked free (unallocated) in its size header.
+    FREE = "free"
+
+
+@dataclass(frozen=True)
+class CellEvidence:
+    """Standalone evidence record for one physically present hive cell.
+
+    Every record keeps the raw file offset of the cell so the classification
+    can be re-checked byte-for-byte against the image. ``file_offset`` points
+    at the cell's size header; ``offset`` is the hive-relative cell index used
+    by the format.
+
+    ``class_`` is named with a trailing underscore because ``class`` is a
+    Python keyword; :attr:`kind` is the readable alias.
+    """
+
+    #: Absolute offset of the cell size header in the hive file.
+    file_offset: int
+    #: Hive-relative cell index, as stored in ``HCELL_INDEX`` references.
+    offset: int
+    #: Size of the cell in bytes, including the 4-byte size header.
+    size: int
+    #: Whether the size header marks the cell as allocated.
+    allocated: bool
+    #: Two byte signature at the start of the cell body (``nk``, ``vk``, ...).
+    signature: bytes
+    #: The evidence classification of this cell.
+    class_: CellEvidenceClass
+    #: The cell index that references this cell, ``None`` for the root key.
+    referrer: int | None = None
+    #: Whether the cell is reachable from the root key at all.
+    reachable: bool = False
+    #: Set when a reachable cell references a cell that is physically present
+    #: but marked free; the reference is kept as evidence of a conflict.
+    allocation_conflict: bool = False
+
+    @property
+    def kind(self) -> CellEvidenceClass:
+        """Alias for :attr:`class_`."""
+        return self.class_
+
+
+@dataclass(frozen=True)
+class CellClassification:
+    """The complete cell classification for one hive.
+
+    ``cells`` holds one :class:`CellEvidence` per physically present cell, in
+    ascending ``offset`` order. ``dangling_references`` counts references
+    found in reachable cells that point outside the physically present cells,
+    grouped by the kind of reference (``subkey``, ``value``, ...). They are
+    kept because a dangling reference is itself evidence of corruption.
+    """
+
+    #: Per-cell evidence records, ordered by ascending cell offset.
+    cells: tuple[CellEvidence, ...]
+    #: Counts of references that do not resolve to an allocated cell.
+    dangling_references: dict[str, int]
+
+    def by_class(self, classification: CellEvidenceClass) -> tuple[CellEvidence, ...]:
+        """Return the evidence records for one classification."""
+        return tuple(record for record in self.cells if record.class_ is classification)
+
+    def evidence(self, offset: int) -> CellEvidence:
+        """Return the evidence record for a hive-relative cell offset."""
+        for record in self.cells:
+            if record.offset == offset:
+                return record
+        raise KeyError(offset)
+
+
+def _field_unpack(body: bytes, struct_type: type, field_name: str, fmt: str) -> tuple:
+    """Unpack a struct field by name using its parsed field offset.
+
+    Using the parsed offset keeps the traversal in sync with ``c_regf.py``
+    instead of duplicating hard-coded field positions.
+    """
+    offset = struct_type.fields[field_name].offset
+    return struct.unpack_from(fmt, body, offset)
 
 
 class RegistryHive:
@@ -139,6 +253,214 @@ class RegistryHive:
 
                 yield offset, allocated, cell
                 offset += 4 + len(data)
+
+    def _scan_physical_cells(self) -> list[tuple[int, int, bool, int, bytes]]:
+        """Scan every hbin and return the physically present cells.
+
+        Each entry is ``(offset, file_offset, allocated, size, signature)`` where
+        ``offset`` is the hive-relative cell index, ``file_offset`` the
+        absolute offset of the cell size header, ``allocated`` the allocation
+        bit of the size header and ``signature`` the first two body bytes.
+
+        The scan walks the cell grid independently of the key tree and also
+        reports cells that are marked free. A malformed size header abandons
+        the rest of that hbin, but not the scan as a whole. An image that is
+        truncated before the header's declared length is scanned only up to
+        its real end; cells past EOF are simply not physically present.
+        """
+        self.fh.seek(0, os.SEEK_END)
+        file_size = self.fh.tell()
+
+        cells = []
+        next_hbin = self._hbin_offset
+        hive_size = self.header.Length + self._hbin_offset
+        hbin_header_size = len(c_regf._HBIN)
+
+        while next_hbin < hive_size and next_hbin < file_size:
+            self.fh.seek(next_hbin)
+            header = self.fh.read(hbin_header_size)
+            if len(header) < hbin_header_size or c_regf._HBIN(header).Signature != 0x6E696268:
+                break
+
+            hbin_size = c_regf._HBIN(header).Size
+            if hbin_size < hbin_header_size:
+                break
+
+            hbin_end = min(next_hbin + hbin_size, file_size)
+            offset = next_hbin + hbin_header_size
+
+            while offset + 4 <= hbin_end:
+                self.fh.seek(offset)
+                raw = struct.unpack("<i", self.fh.read(4))[0]
+                size = abs(raw)
+                if size < 4 or offset + size > hbin_end:
+                    log.warning("Invalid cell size %d at offset 0x%x, skipping rest of hbin", size, offset)
+                    break
+
+                self.fh.seek(offset + 4)
+                signature = self.fh.read(2)
+
+                cells.append((offset - self._hbin_offset, offset, raw < 0, size, signature))
+                offset += size
+
+            next_hbin += hbin_size
+
+        return cells
+
+    def _read_cell(self, file_offset: int) -> tuple[int, bytes]:
+        """Read a cell's signed size and body from the hive file."""
+        self.fh.seek(file_offset)
+        header = self.fh.read(4)
+        if len(header) < 4:
+            return 0, b""
+
+        raw = struct.unpack("<i", header)[0]
+        return raw, self.fh.read(abs(raw) - 4)
+
+    def _reachable_cells(
+        self,
+        physical: dict[int, tuple[int, bool, int, bytes]],
+    ) -> tuple[dict[int, tuple[str, int | None]], dict[int, bool], dict[str, int]]:
+        """Traverse the key tree from the root key and return reachable cell indices.
+
+        Returns the provenance of every visited cell as ``offset -> (kind,
+        referrer)``, a set of cells that are referenced but marked free, and a
+        count of references that do not resolve to a physically present cell.
+        """
+        reached: dict[int, tuple[str, int | None]] = {}
+        referenced_free: dict[int, bool] = {}
+        dangling: dict[str, int] = {}
+        value_list_counts: dict[int, int] = {}
+        pending: list[int] = []
+
+        def body_of(offset: int) -> bytes:
+            return self._read_cell(physical[offset][0])[1]
+
+        def entries(offset: int, count: int, width: int, start: int) -> list[int]:
+            body = body_of(offset)
+            capacity = (len(body) - start) // width
+            return [struct.unpack_from("<I", body, start + i * width)[0] for i in range(min(count, capacity))]
+
+        def push(target: int, kind: str, referrer: int | None) -> None:
+            if target in (0, HIVE_END) or target & VOLATILE_CELL:
+                return
+
+            if target not in physical:
+                dangling[kind] = dangling.get(kind, 0) + 1
+                return
+
+            if not physical[target][1]:
+                # Physically present but marked free: the reference is real
+                # evidence of a conflict, but its contents are not trustworthy
+                # enough to keep traversing through.
+                referenced_free[target] = True
+                return
+
+            if target not in reached:
+                reached[target] = (kind, referrer)
+                pending.append(target)
+
+        push(self.header.RootCell, "root", None)
+
+        while pending:
+            offset = pending.pop()
+            body = body_of(offset)
+            signature = body[:2]
+            kind, _ = reached[offset]
+
+            if kind == "value_list":
+                for entry in entries(offset, value_list_counts.get(offset, 0), 4, 0):
+                    push(entry, "value", offset)
+                continue
+
+            if signature == b"nk":
+                subkey_counts = _field_unpack(body, c_regf._CM_KEY_NODE, "SubKeyCounts", "<II")
+                subkey_lists = _field_unpack(body, c_regf._CM_KEY_NODE, "SubKeyLists", "<II")
+                value_list = _field_unpack(body, c_regf._CM_KEY_NODE, "ValueList", "<II")
+                for index in (0, 1):
+                    if subkey_counts[index]:
+                        push(subkey_lists[index], "subkey_list", offset)
+                if value_list[0]:
+                    value_list_counts[value_list[1]] = value_list[0]
+                    push(value_list[1], "value_list", offset)
+                if (security := _field_unpack(body, c_regf._CM_KEY_NODE, "Security", "<I")[0]) != HIVE_END:
+                    push(security, "security", offset)
+                if (class_name := _field_unpack(body, c_regf._CM_KEY_NODE, "Class", "<I")[0]) != HIVE_END:
+                    push(class_name, "class", offset)
+
+            elif signature in (b"li", b"lh", b"lf", b"ri"):
+                count = struct.unpack_from("<H", body, 2)[0]
+                width = 8 if signature in (b"lh", b"lf") else 4
+                child_kind = "subkey_list" if signature == b"ri" else "subkey"
+                for entry in entries(offset, count, width, 4):
+                    push(entry, child_kind, offset)
+
+            elif signature == b"vk":
+                data_length = _field_unpack(body, c_regf._CM_KEY_VALUE, "DataLength", "<I")[0]
+                data = _field_unpack(body, c_regf._CM_KEY_VALUE, "Data", "<I")[0]
+                if data_length & VOLATILE_CELL:
+                    # Inline data: the Data field holds bytes, not a cell index
+                    continue
+                if self.version > 4 and data_length > CM_KEY_VALUE_BIG:
+                    push(data, "big_data", offset)
+                else:
+                    push(data, "value_data", offset)
+
+            elif signature == b"db":
+                count = _field_unpack(body, c_regf._CM_BIG_DATA, "Count", "<H")[0]
+                data_list = _field_unpack(body, c_regf._CM_BIG_DATA, "List", "<I")[0]
+                push(data_list, "big_data_list", offset)
+                if data_list in physical:
+                    for entry in entries(data_list, count, 4, 0):
+                        push(entry, "big_data_segment", offset)
+
+        return reached, referenced_free, dangling
+
+    def classify_cells(self) -> CellClassification:
+        """Classify every physically present cell as reachable, lost or free.
+
+        This combines an independent physical scan of the hbin cell grid with
+        a traversal from the root key, so that cells which are allocated but
+        no longer attached to the key tree (for example left behind by a
+        deleted key or value) are reported as :attr:`CellEvidenceClass.LOST`
+        instead of silently disappearing. Every :class:`CellEvidence` keeps
+        the raw file offset needed to re-examine the cell in the image.
+        """
+        physical: dict[int, tuple[int, bool, int, bytes]] = {
+            offset: (file_offset, allocated, size, signature)
+            for offset, file_offset, allocated, size, signature in self._scan_physical_cells()
+        }
+
+        reached, referenced_free, dangling = self._reachable_cells(physical)
+
+        records = []
+        for offset in sorted(physical):
+            file_offset, allocated, size, signature = physical[offset]
+            if not allocated:
+                classification = CellEvidenceClass.FREE
+            elif offset in reached:
+                classification = CellEvidenceClass.REACHABLE
+            else:
+                classification = CellEvidenceClass.LOST
+
+            provenance = reached.get(offset)
+            referrer = provenance[1] if provenance else None
+
+            records.append(
+                CellEvidence(
+                    file_offset=file_offset,
+                    offset=offset,
+                    size=size,
+                    allocated=allocated,
+                    signature=signature,
+                    class_=classification,
+                    referrer=referrer,
+                    reachable=offset in reached,
+                    allocation_conflict=offset in referenced_free,
+                )
+            )
+
+        return CellClassification(cells=tuple(records), dangling_references=dangling)
 
 
 class Cell:
